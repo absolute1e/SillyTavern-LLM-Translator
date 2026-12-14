@@ -44,6 +44,7 @@ const DEFAULTS = Object.freeze({
     max_tokens: 4096,
     chunk_size: 1500, // символов в одной части, 0 — не делить
     extra_body: '',
+    disable_thinking: true, // DeepSeek V4 / flash: thinking: { type: 'disabled' }
     prompt: DEFAULT_PROMPT,
 });
 
@@ -112,7 +113,7 @@ function emptyReason(result) {
     }
     if (finish === 'length' || finish === 'max_tokens') {
         return reasoning
-            ? 'Модель потратила все Max tokens на размышления (reasoning) и не успела перевести. Увеличь Max tokens или выбери модель без reasoning.'
+            ? 'Модель потратила все Max tokens на размышления (reasoning) и не успела перевести. Включи «Выключить размышления», увеличь Max tokens или выбери модель без reasoning.'
             : 'Ответ упёрся в Max tokens. Увеличь Max tokens или уменьши «Размер части» в «Дополнительно».';
     }
     if (reasoning) {
@@ -122,11 +123,13 @@ function emptyReason(result) {
 }
 
 function parseExtraBody() {
-    const raw = String(settings().extra_body || '').trim();
-    if (!raw) return {};
+    const s = settings();
+    const base = s.disable_thinking ? { thinking: { type: 'disabled' } } : {};
+    const raw = String(s.extra_body || '').trim();
+    if (!raw) return base;
     try {
         const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return { ...base, ...parsed };
     } catch { /* ниже */ }
     throw new Error('«Доп. параметры запроса» — неверный JSON');
 }
@@ -148,6 +151,7 @@ function errorMessage(data, fallback) {
     if (/unauthori[sz]ed|\b401\b|invalid.*key|authentication/i.test(message)) return `Неверный или пустой API ключ (${message})`;
     if (/payment|\b402\b|insufficient|balance|quota/i.test(message)) return `У провайдера закончился баланс/квота (${message})`;
     if (/too many|\b429\b|rate limit/i.test(message)) return `Слишком много запросов, подожди немного (${message})`;
+    if (/thinking|unrecognized|unknown (field|param)|extra inputs/i.test(message)) return `Провайдер не понимает параметр thinking — сними галочку «Выключить размышления» (${message})`;
     if (/not found|\b404\b/i.test(message)) return `Не найдено — проверь API URL и название модели (${message})`;
     return message;
 }
@@ -615,6 +619,11 @@ function settingsHtml() {
         <option value="direct">Напрямую из браузера</option>
       </select>
 
+      <label class="checkbox_label" for="llmtr_disable_thinking">
+        <input id="llmtr_disable_thinking" type="checkbox">
+        <span>Выключить размышления <small>(DeepSeek V4 / flash: быстрее, дешевле и без пустых ответов; сними, если провайдер ругается)</small></span>
+      </label>
+
       <div class="flex-container">
         <div id="llmtr_test" class="menu_button"><i class="fa-solid fa-plug"></i> Проверить</div>
       </div>
@@ -719,6 +728,7 @@ function loadSettingsToUi() {
     $('#llmtr_input_language').val(s.input_language);
     $('#llmtr_auto_mode').val(s.auto_mode);
     $('#llmtr_input_button').prop('checked', s.input_button);
+    $('#llmtr_disable_thinking').prop('checked', s.disable_thinking);
     $('#llmtr_temperature').val(s.temperature);
     $('#llmtr_max_tokens').val(s.max_tokens);
     $('#llmtr_chunk_size').val(s.chunk_size);
@@ -738,6 +748,10 @@ function bindUi() {
     $('#llmtr_enabled').on('change', function () {
         settings().enabled = $(this).prop('checked');
         applyVisibility();
+        save();
+    });
+    $('#llmtr_disable_thinking').on('change', function () {
+        settings().disable_thinking = $(this).prop('checked');
         save();
     });
     $('#llmtr_input_button').on('change', function () {
