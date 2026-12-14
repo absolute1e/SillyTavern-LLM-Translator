@@ -1,0 +1,36 @@
+.llmtr-settings h4 {
+    margin: 10px 0 4px;
+}
+
+.llmtr-settings label {
+    display: block;
+    margin-top: 6px;
+}
+
+.llmtr-settings label.checkbox_label {
+    display: flex;
+}
+
+.llmtr-settings .menu_button {
+    white-space: nowrap;
+}
+
+.llmtr-settings #llmtr_test,
+.llmtr-settings #llmtr_prompt_reset {
+    margin-top: 8px;
+}
+
+.llmtr-settings .llmtr-hint {
+    display: block;
+    margin-top: 8px;
+    opacity: 0.7;
+}
+
+/* Выключено — прячем кнопки на сообщениях */
+body.llmtr-off .llmtr_mes_btn {
+    display: none !important;
+}
+
+.llmtr_mes_btn.fa-spinner {
+    opacity: 1 !important;
+}

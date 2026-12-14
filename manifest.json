@@ -1,0 +1,12 @@
+{
+    "display_name": "LLM Translator",
+    "loading_order": 100,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "Maxon",
+    "version": "1.0.0",
+    "homePage": "https://github.com/absolute1e/SillyTavern-LLM-Translator",
+    "auto_update": true
+}
