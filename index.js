@@ -40,6 +40,7 @@ const DEFAULTS = Object.freeze({
     input_language: 'English', // на какой язык переводить твои сообщения
     auto_mode: 'none', // none | responses | inputs | both
     input_button: true,
+    button_place: 'visible', // visible — рядом с ✏️, menu — в меню «…»
     temperature: 0.2,
     max_tokens: 4096,
     chunk_size: 1500, // символов в одной части, 0 — не делить
@@ -648,6 +649,12 @@ function settingsHtml() {
         <input id="llmtr_input_button" type="checkbox"> <span>Кнопка 🌐 у поля ввода</span>
       </label>
 
+      <label for="llmtr_button_place">Кнопка 🌐 на сообщениях</label>
+      <select id="llmtr_button_place" class="text_pole">
+        <option value="visible">Всегда видна (рядом с ✏️)</option>
+        <option value="menu">В меню «…»</option>
+      </select>
+
       <div class="inline-drawer">
         <div class="inline-drawer-toggle inline-drawer-header">
           <span>Дополнительно</span>
@@ -699,14 +706,26 @@ function menuHtml() {
 
 const MES_BUTTON = '<div title="Перевести (LLM)" class="mes_button llmtr_mes_btn fa-solid fa-globe" tabindex="0"></div>';
 
-function injectMessageButtons() {
-    const template = $('#message_template .extraMesButtons');
-    if (template.length && !template.find('.llmtr_mes_btn').length) {
-        template.prepend(MES_BUTTON);
+/**
+ * Ставит кнопку перевода в сообщения.
+ * Строка кнопок в ST не переносится и обрезается СЛЕВА, поэтому кнопку
+ * ставим справа: рядом с ✏️ или в конец меню «…».
+ */
+function placeButton(mesButtons) {
+    const $row = $(mesButtons);
+    $row.find('.llmtr_mes_btn').remove();
+    if (settings().button_place === 'menu') {
+        $row.find('.extraMesButtons').append(MES_BUTTON);
+    } else {
+        const edit = $row.children('.mes_edit');
+        if (edit.length) edit.before(MES_BUTTON);
+        else $row.append(MES_BUTTON);
     }
-    $('#chat .mes .extraMesButtons').each(function () {
-        if (!$(this).find('.llmtr_mes_btn').length) $(this).prepend(MES_BUTTON);
-    });
+}
+
+function injectMessageButtons() {
+    $('#message_template .mes_buttons').each(function () { placeButton(this); });
+    $('#chat .mes .mes_buttons').each(function () { placeButton(this); });
 }
 
 function applyVisibility() {
@@ -729,6 +748,7 @@ function loadSettingsToUi() {
     $('#llmtr_auto_mode').val(s.auto_mode);
     $('#llmtr_input_button').prop('checked', s.input_button);
     $('#llmtr_disable_thinking').prop('checked', s.disable_thinking);
+    $('#llmtr_button_place').val(s.button_place);
     $('#llmtr_temperature').val(s.temperature);
     $('#llmtr_max_tokens').val(s.max_tokens);
     $('#llmtr_chunk_size').val(s.chunk_size);
@@ -788,6 +808,11 @@ function bindUi() {
 
     $('#llmtr_route').on('change', function () {
         settings().route = String($(this).val());
+        save();
+    });
+    $('#llmtr_button_place').on('change', function () {
+        settings().button_place = String($(this).val());
+        injectMessageButtons();
         save();
     });
     $('#llmtr_auto_mode').on('change', function () {
