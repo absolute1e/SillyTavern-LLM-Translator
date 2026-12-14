@@ -42,6 +42,8 @@ const DEFAULTS = Object.freeze({
     input_button: true,
     temperature: 0.2,
     max_tokens: 4096,
+    chunk_size: 1500, // символов в одной части, 0 — не делить
+    extra_body: '',
     prompt: DEFAULT_PROMPT,
 });
 
@@ -86,7 +88,47 @@ function extractContent(data) {
     if (Array.isArray(content)) {
         content = content.map(part => (typeof part === 'string' ? part : part?.text ?? '')).join('');
     }
-    return String(content ?? '');
+    return {
+        content: String(content ?? ''),
+        finish: String(choice?.finish_reason ?? choice?.native_finish_reason ?? '').toLowerCase(),
+        reasoning: String(choice?.message?.reasoning_content ?? choice?.message?.reasoning ?? ''),
+        refusal: String(choice?.message?.refusal ?? ''),
+        data,
+    };
+}
+
+/**
+ * Объясняет, почему API вернул пустой текст.
+ */
+function emptyReason(result) {
+    const { finish, reasoning, refusal, data } = result;
+    console.warn(LOG, 'Пустой ответ API:', data);
+
+    if (refusal) {
+        return `Модель отказалась переводить: ${refusal.slice(0, 200)}`;
+    }
+    if (/content_filter|safety|prohibited|blocked|recitation/.test(finish)) {
+        return 'Провайдер заблокировал текст фильтром контента. Выбери другую модель или провайдера.';
+    }
+    if (finish === 'length' || finish === 'max_tokens') {
+        return reasoning
+            ? 'Модель потратила все Max tokens на размышления (reasoning) и не успела перевести. Увеличь Max tokens или выбери модель без reasoning.'
+            : 'Ответ упёрся в Max tokens. Увеличь Max tokens или уменьши «Размер части» в «Дополнительно».';
+    }
+    if (reasoning) {
+        return 'Модель выдала только размышления (reasoning) без перевода. Выбери модель без reasoning или отключи его через «Доп. параметры запроса».';
+    }
+    return `API вернул пустой ответ${finish ? ` (finish_reason: ${finish})` : ''}. Чаще всего это фильтр контента у провайдера или модели.`;
+}
+
+function parseExtraBody() {
+    const raw = String(settings().extra_body || '').trim();
+    if (!raw) return {};
+    try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch { /* ниже */ }
+    throw new Error('«Доп. параметры запроса» — неверный JSON');
 }
 
 function cleanOutput(text) {
@@ -125,6 +167,10 @@ async function requestViaServer(messages, signal) {
         // Заголовок передаётся бэкенду ST и перекрывает ключ Custom из настроек ST
         body.custom_include_headers = JSON.stringify({ Authorization: `Bearer ${s.api_key.trim()}` });
     }
+    const extra = parseExtraBody();
+    if (Object.keys(extra).length) {
+        body.custom_include_body = JSON.stringify(extra);
+    }
 
     const response = await fetch('/api/backends/chat-completions/generate', {
         method: 'POST',
@@ -145,6 +191,7 @@ async function requestViaServer(messages, signal) {
 
 async function requestDirect(messages, signal) {
     const s = settings();
+    parseExtraBody(); // проверить JSON до запроса
     let response;
     try {
         response = await fetch(`${normalizeUrl(s.api_url)}/chat/completions`, {
@@ -159,6 +206,7 @@ async function requestDirect(messages, signal) {
                 temperature: Number(s.temperature),
                 max_tokens: Number(s.max_tokens),
                 stream: false,
+                ...parseExtraBody(),
             }),
             signal,
         });
@@ -177,6 +225,57 @@ async function requestDirect(messages, signal) {
 }
 
 /**
+ * Делит текст на части по абзацам, чтобы длинные сообщения не упирались в лимиты.
+ * @returns {{ body: string, sep: string }[]}
+ */
+function splitText(text, limit) {
+    const finish = (body) => {
+        const m = body.match(/(\n\s*\n)$/);
+        return m ? { body: body.slice(0, -m[1].length), sep: m[1] } : { body, sep: '' };
+    };
+    if (!limit || limit < 200 || text.length <= limit) return [{ body: text, sep: '' }];
+
+    const parts = text.split(/(\n\s*\n)/);
+    const chunks = [];
+    let body = '';
+    for (let i = 0; i < parts.length; i += 2) {
+        const para = parts[i];
+        const sep = parts[i + 1] ?? '';
+        if (body && body.length + para.length > limit) {
+            chunks.push(finish(body));
+            body = '';
+        }
+        body += para + sep;
+    }
+    if (body) chunks.push(finish(body));
+    return chunks;
+}
+
+async function translateChunk(text, language, signal) {
+    const s = settings();
+    if (!text.trim()) return text;
+
+    const key = `${language}\u0000${s.model}\u0000${text}`;
+    if (cache.has(key)) return cache.get(key);
+
+    const messages = [
+        { role: 'system', content: s.prompt.replaceAll('{{language}}', language) },
+        { role: 'user', content: `<text>\n${text}\n</text>` },
+    ];
+
+    const response = s.route === 'direct'
+        ? await requestDirect(messages, signal)
+        : await requestViaServer(messages, signal);
+
+    const result = cleanOutput(response.content);
+    if (!result) throw new Error(emptyReason(response));
+
+    cache.set(key, result);
+    if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
+    return result;
+}
+
+/**
  * Переводит текст на указанный язык.
  * @param {string} text
  * @param {string} [language]
@@ -191,24 +290,25 @@ async function translateText(text, language, signal) {
     if (!normalizeUrl(s.api_url)) throw new Error('Не указан API URL');
     if (!s.model.trim()) throw new Error('Не указана модель');
 
-    const key = `${language}\u0000${s.model}\u0000${text}`;
-    if (cache.has(key)) return cache.get(key);
+    const chunks = splitText(String(text), Number(s.chunk_size));
+    if (chunks.length === 1) return translateChunk(chunks[0].body, language, signal);
 
-    const messages = [
-        { role: 'system', content: s.prompt.replaceAll('{{language}}', language) },
-        { role: 'user', content: `<text>\n${text}\n</text>` },
-    ];
-
-    const raw = s.route === 'direct'
-        ? await requestDirect(messages, signal)
-        : await requestViaServer(messages, signal);
-
-    const result = cleanOutput(raw);
-    if (!result) throw new Error('API вернул пустой ответ');
-
-    cache.set(key, result);
-    if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
-    return result;
+    const out = [];
+    const errors = [];
+    for (const chunk of chunks) {
+        try {
+            out.push(await translateChunk(chunk.body, language, signal) + chunk.sep);
+        } catch (error) {
+            if (error?.name === 'AbortError') throw error;
+            errors.push(error);
+            out.push(chunk.body + chunk.sep); // оставляем оригинал этой части
+        }
+    }
+    if (errors.length === chunks.length) throw errors[0];
+    if (errors.length) {
+        toastr.warning(`${errors.length} из ${chunks.length} частей оставлены без перевода: ${errors[0].message}`, 'Перевод частичный', { timeOut: 10000 });
+    }
+    return out.join('');
 }
 
 async function fetchModels() {
@@ -555,6 +655,10 @@ function settingsHtml() {
               <input id="llmtr_max_tokens" class="text_pole" type="number" min="64" max="65536" step="64">
             </div>
           </div>
+          <label for="llmtr_chunk_size">Размер части, символов <small>(длинные сообщения переводятся по абзацам; 0 — целиком)</small></label>
+          <input id="llmtr_chunk_size" class="text_pole" type="number" min="0" max="20000" step="100">
+          <label for="llmtr_extra_body">Доп. параметры запроса <small>(JSON, необязательно)</small></label>
+          <textarea id="llmtr_extra_body" class="text_pole textarea_compact" rows="2" placeholder='{"reasoning": {"enabled": false}}'></textarea>
           <label for="llmtr_prompt">Промпт переводчика <small>({{language}} — язык перевода)</small></label>
           <textarea id="llmtr_prompt" class="text_pole textarea_compact" rows="8"></textarea>
           <div class="flex-container">
@@ -617,6 +721,8 @@ function loadSettingsToUi() {
     $('#llmtr_input_button').prop('checked', s.input_button);
     $('#llmtr_temperature').val(s.temperature);
     $('#llmtr_max_tokens').val(s.max_tokens);
+    $('#llmtr_chunk_size').val(s.chunk_size);
+    $('#llmtr_extra_body').val(s.extra_body);
     $('#llmtr_prompt').val(s.prompt);
     applyVisibility();
 }
@@ -662,6 +768,8 @@ function bindUi() {
     bindText('#llmtr_input_language', 'input_language', v => String(v).trim() || DEFAULTS.input_language);
     bindText('#llmtr_temperature', 'temperature', v => Number(v) || 0);
     bindText('#llmtr_max_tokens', 'max_tokens', v => Number(v) || DEFAULTS.max_tokens);
+    bindText('#llmtr_chunk_size', 'chunk_size', v => Math.max(0, Number(v) || 0));
+    bindText('#llmtr_extra_body', 'extra_body', v => String(v));
     bindText('#llmtr_prompt', 'prompt', v => String(v) || DEFAULT_PROMPT);
 
     $('#llmtr_route').on('change', function () {
